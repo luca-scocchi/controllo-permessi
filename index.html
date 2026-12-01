@@ -1435,6 +1435,23 @@ async function regInBrowser(righe, b){
     for (const [r, rx] of rows) if (r > hdr && (hasVal(cellOf(rx, col.p, r)) || hasVal(cellOf(rx, col.n, r)))) last = Math.max(last, r);
     if (last === hdr) throw new Error('Il Foglio1 non ha ancora righe da usare come modello.');
     const tpl = rows.get(last), tplCells = [...tpl.matchAll(/<c r="([A-Z]+)\d+"[^>]*?(?:\/>|>[\s\S]*?<\/c>)/g)].map(m => ({L:m[1], xml:m[0]}));
+    // stili con formato data: se la cella modello non lo ha (es. conteneva "-"), la data uscirebbe come numero (44680)
+    const stX = (await zip.file('xl/styles.xml')?.async('string')) || '';
+    const fmtData = new Set([14,15,16,17,22,27,30,36,45,46,47,50,57]);
+    for (const m of stX.matchAll(/<numFmt [^>]*?numFmtId="(\d+)"[^>]*?formatCode="([^"]*)"/g))
+      if (/[dy]/i.test(m[2].replace(/\[[^\]]*\]|&quot;.*?&quot;|"[^"]*"/g, ''))) fmtData.add(+m[1]);
+    const xfs = [...(((stX.match(/<cellXfs[^>]*>([\s\S]*?)<\/cellXfs>/) || [])[1]) || '').matchAll(/<xf [^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g)].map(m => m[0]);
+    const isData = s => s != null && !!xfs[+s] && fmtData.has(+((xfs[+s].match(/numFmtId="(\d+)"/) || [])[1] || 0));
+    const stIdx = xml => (xml.match(/ s="(\d+)"/) || [])[1];
+    const colData = [col.g, ...col.corsi].filter(Boolean);
+    let stData = colData.map(L => stIdx(tplCells.find(c => c.L === L)?.xml || '')).find(isData);
+    for (const L of colData){ if (stData != null) break;
+      for (const m of x.matchAll(new RegExp(`<c r="${L}\\d+"[^>]*? s="(\\d+)"`, 'g'))) if (isData(m[1])){ stData = m[1]; break; } }
+    if (stData == null && xfs.length){   // nessuna data nel foglio: aggiungo uno stile gg/mm/aaaa
+      zip.file('xl/styles.xml', stX.replace(/<cellXfs([^>]*?)count="(\d+)"([^>]*)>([\s\S]*?)<\/cellXfs>/, (a, p1, n, p3, inner) =>
+        `<cellXfs${p1}count="${+n + 1}"${p3}>${inner}<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>`));
+      stData = String(xfs.length);
+    }
     // formule condivise: testo della cella "madre" per si
     const master = {};
     for (const m of x.matchAll(/<c r="[A-Z]+(\d+)"[^>]*>\s*<f ([^>]*)>([^<]+)<\/f>/g)){
@@ -1451,14 +1468,16 @@ async function regInBrowser(righe, b){
       r++;
       const vals = {};
       vals[col.p] = {n:+num};
-      if (col.g && it.giorno) vals[col.g] = {n:serial(it.giorno)};
+      if (col.g && it.giorno) vals[col.g] = {n:serial(it.giorno), d:true};
       vals[col.n] = {s:(it.nominativi||[]).join(' - ')};
       const cn = String(it.costruzione||'').replace(/\D/g,''); if (col.c && cn) vals[col.c] = {n:+cn};
       if (col.capo && it.capo?.trim()) vals[col.capo] = {s:it.capo.trim().toUpperCase()};
-      col.corsi.forEach((L,k) => { const d = (it.esperienze||[])[k]; vals[L] = d ? {n:serial(d)} : {s:'-'}; });
-      const cells = tplCells.map(({L, xml}) => {
-        const st = (xml.match(/ s="(\d+)"/) || [])[0] || '';
+      col.corsi.forEach((L,k) => { const d = (it.esperienze||[])[k]; vals[L] = d ? {n:serial(d), d:true} : {s:'-'}; });
+      const tutte = [...tplCells, ...Object.keys(vals).filter(L => !tplCells.some(c => c.L === L)).map(L => ({L, xml:''}))]
+        .sort((a, b) => colN(a.L) - colN(b.L));
+      const cells = tutte.map(({L, xml}) => {
         const v = vals[L];
+        const st = v?.d && !isData(stIdx(xml)) && stData != null ? ` s="${stData}"` : (xml.match(/ s="(\d+)"/) || [])[0] || '';
         if (v) return v.n != null ? `<c r="${L}${r}"${st}><v>${v.n}</v></c>` : `<c r="${L}${r}"${st} t="inlineStr"><is><t>${xmlEsc(v.s)}</t></is></c>`;
         let f = null;
         const fm = xml.match(/<f([^>]*)>([^<]*)<\/f>|<f([^>]*)\/>/);

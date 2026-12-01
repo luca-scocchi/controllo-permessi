@@ -283,6 +283,7 @@ input{caret-color:var(--fg)}
 .fields input,.ptab input{border:1px solid var(--line);border-radius:8px;padding:5px 9px;background:var(--bg);width:128px;color:var(--fg);font-size:14px}
 .fields input:hover,.ptab input:hover{border-color:var(--faint)}
 .fields input:focus,.ptab input:focus{border-color:var(--fg)}
+.fields .f-capo input{width:220px;text-transform:uppercase}
 .fields .val{color:var(--fg);font-size:14px;padding:6px 0}
 .fields .lnk{color:var(--fg);font-size:14px;padding:6px 0;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}
 .fields .lnk:hover{text-decoration-color:var(--fg)}
@@ -397,7 +398,8 @@ pre{white-space:pre-wrap;font:12px/1.55 "IBM Plex Mono",Consolas,monospace;color
   .badge{height:28px}
   .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
   .fields input{width:100%}
-  .fields label:has(.lnk){grid-column:1/-1}
+  .fields label:has(.lnk),.fields .f-capo{grid-column:1/-1}
+  .fields .f-capo input{width:100%}
   .fields .lnk{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
   .fixrow{gap:10px}
   .fixrow .btn[data-act="fix"]{white-space:normal;height:auto;min-height:40px;padding:8px 14px;text-align:left;line-height:1.3}
@@ -468,6 +470,7 @@ pre{white-space:pre-wrap;font:12px/1.55 "IBM Plex Mono",Consolas,monospace;color
 <div id="pay" role="dialog" aria-modal="true" aria-labelledby="payH"></div>
 <div id="auth"></div>
 <datalist id="dlEmp"></datalist>
+<datalist id="dlCapi"></datalist>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -595,12 +598,14 @@ async function loadExcel(file, remember, quando){
       const cP = cols.find(i => String(h[i]).toLowerCase().includes('permesso'));
       const cG = cols.find(i => String(h[i]).toLowerCase().includes('giorno'));
       const cNm = cols.find(i => String(h[i]).toLowerCase().includes('nominativ'));
+      const cC = cols.find(i => String(h[i]).trim().toLowerCase() === 'capo');
       for (const r of rows.slice(hp+1)){
         if (!r[cNm] && !r[cP]) continue;
-        permitRows.push({_permesso: r[cP]!=null ? String(r[cP]).replace(/\D/g,'') : '', _giorno: toDate(r[cG]), _nomi: String(r[cNm]??''), _cells: cols.map(i=>r[i])});
+        permitRows.push({_permesso: r[cP]!=null ? String(r[cP]).replace(/\D/g,'') : '', _giorno: toDate(r[cG]), _nomi: String(r[cNm]??''), _capo: cC!=null ? String(r[cC]??'').trim() : '', _cells: cols.map(i=>r[i])});
       }
     }
   }
+  aggiornaCapi();
   $('#dlEmp').innerHTML = [...employees].sort((a, b) => a[1].nome.localeCompare(b[1].nome)).map(([k, e]) => `<option value="${k}">${esc(e.nome)}</option>`).join('');
   $('#xName').textContent = file.name;
   setTimeout(mostraModifiche);
@@ -656,6 +661,71 @@ function codesIn(text){
     out.push({code:m[1], ruolo: (idxA>=0 && m.index>idxA) ? 'Assistente esterno' : 'Addetto'});
   }
   return out;
+}
+// capo = preposto dell'impresa appaltatrice: riquadro "NOMINATIVO …" nella colonna di destra del modulo
+let capiNoti = [];   // capi già scritti nel Foglio1, il più usato per primo
+function aggiornaCapi(){
+  const n = new Map();
+  for (const r of permitRows){ const c = norm(r._capo); if (c.length > 2) n.set(c, (n.get(c) || 0) + 1); }
+  capiNoti = [...n].sort((a, b) => b[1] - a[1]).map(x => x[0]);
+  $('#dlCapi').innerHTML = capiNoti.map(c => `<option value="${esc(c)}">`).join('');
+}
+const lev = (a, b) => { const d = Array.from({length:a.length+1}, (_, i) => [i]); for (let j=1;j<=b.length;j++) d[0][j] = j;
+  for (let i=1;i<=a.length;i++) for (let j=1;j<=b.length;j++) d[i][j] = Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+(a[i-1]===b[j-1]?0:1)); return d[a.length][b.length]; };
+// porta il nome letto alla grafia già usata nel registro (es. "SASHl SARKFR" -> "SASHI SARKER")
+function capoNoto(letto){
+  const w = norm(letto).split(' ').filter(x => x.length > 1);
+  if (!w.length) return '';
+  const simile = (a, b) => lev(a, b) <= (Math.min(a.length, b.length) >= 5 ? 2 : 1);
+  let best = '', bs = 0;
+  for (const c of capiNoti){
+    const cw = c.split(' ');
+    const ok = cw.filter(x => w.some(y => simile(x, y))).length;
+    const sc = ok / Math.max(cw.length, w.length);
+    if (ok === cw.length && sc > bs){ best = c; bs = sc; }
+  }
+  return best || norm(letto);
+}
+const NOMIN = /N[O0]M[I1L|]NAT[I1L|]V[O0]?/;
+// 2ª possibilità: lettura ingrandita del solo riquadro in alto a destra (testo piccolo o foto storta)
+async function leggiCapoZona(worker, canvas, lines, yFine){
+  const W = canvas.width, H = canvas.height;
+  const lp = lines.find(l => /PREPOST[O0]\s+IMPRESA|APPALTATRICE/i.test(l.text) && l.bbox.y0 < (yFine || H*0.5));
+  const y0 = lp ? Math.max(0, lp.bbox.y0 - 10) : H*0.1;
+  const y1 = Math.min(H, yFine && yFine > y0 + 40 ? yFine : y0 + H*0.22);
+  const x0 = Math.round(W*0.4), k = 2;
+  const c = document.createElement('canvas'); c.width = Math.round((W - x0)*k); c.height = Math.round((y1 - y0)*k);
+  c.getContext('2d').drawImage(canvas, x0, y0, W - x0, y1 - y0, 0, 0, c.width, c.height);
+  await worker.setParameters({tessedit_pageseg_mode:'6', tessedit_char_whitelist:''});
+  const {data} = await worker.recognize(c);
+  const testo = data.text;
+  for (const riga of testo.split(/\r?\n/)){
+    const up = riga.toUpperCase();
+    if (!NOMIN.test(up) || /PERSONALE|ASSISTENTE|ADDETT/.test(up)) continue;
+    const nome = norm(up.split(NOMIN).pop()).replace(/\b(RECAPITO|TELEFONICO|IMPRESA|APPALTATRICE)\b.*$/, '').replace(/\b\d.*$/, '').trim();
+    if (nome.length > 2) return {capo: capoNoto(nome), testo};
+  }
+  const w = norm(testo).split(' ');   // nessuna riga "NOMINATIVO": cerca un capo già noto nel testo
+  const sim = (a, b) => lev(a, b) <= (Math.min(a.length, b.length) >= 5 ? 2 : 1);
+  return {capo: capiNoti.find(cn => cn.split(' ').every(x => w.some(y => sim(x, y)))) || '', testo};
+}
+function leggiCapo(lines, W){
+  const pulisci = t => norm(t).replace(/\b(RECAPITO|TELEFONICO|IMPRESA|APPALTATRICE|OFFICINA|PREPOSTO)\b.*$/, '').replace(/\b\d.*$/, '').trim();
+  const cand = [];
+  for (const l of lines){
+    const up = l.text.toUpperCase();
+    if (!NOMIN.test(up) || /PERSONALE|ASSISTENTE|ADDETT/.test(up)) continue;
+    const parti = up.split(NOMIN).slice(1).map(pulisci).filter(x => x.length > 2);
+    if (!parti.length) continue;
+    // riga che inizia nella metà destra, oppure riga unica che contiene entrambe le colonne: l'ultimo nome è quello dell'impresa
+    if (l.bbox.x0 > W * 0.45 || parti.length > 1) cand.push({nome: parti[parti.length-1], dx: true});
+    else cand.push({nome: parti[0], dx: false});
+  }
+  const dx = cand.find(c => c.dx);
+  if (dx) return capoNoto(dx.nome);
+  // colonna non riconosciuta: vale solo un nome che è già un capo del registro
+  for (const c of cand){ const k = capoNoto(c.nome); if (capiNoti.includes(k)) return k; }
+  return '';
 }
 // unisce le due letture scartando i quasi-doppioni (1 cifra diversa)
 function mergeCodes(lists){
@@ -742,7 +812,7 @@ async function thumb(file){
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
   return c.toDataURL('image/jpeg', 0.75);
 }
-const strip = r => ({file:r.file, url:r.url, permesso:r.permesso, data:r.data, cn:r.cn, impresa:r.impresa, testo:r.testo, stato:r.stato,
+const strip = r => ({file:r.file, url:r.url, permesso:r.permesso, data:r.data, cn:r.cn, impresa:r.impresa, capo:r.capo||'', testo:r.testo, stato:r.stato,
                      codes:r.codes.map(c=>({code:c.code, ruolo:c.ruolo}))});
 async function saveSession(){
   if (!sessionId || !results.length) return;
@@ -1154,7 +1224,6 @@ function regBlock(r){
   return '';
 }
 function openReg(){
-  const capo = lsGet('spaziConfinati.capo', '');
   const items = results.map((r,i) => {
     const why = regBlock(r);
     const meta = [fmtD(r.data), r.cn && `Costr. navale ${r.cn}`, r.people.map(p=>p.nome).filter(Boolean).join(', ')].filter(Boolean).join(' · ');
@@ -1162,7 +1231,7 @@ function openReg(){
       <input type="checkbox" data-i="${i}" ${why?'disabled':'checked'} aria-label="Aggiungi permesso ${esc(r.permesso)}">
       <div style="flex:1;min-width:0"><div class="t">Permesso <span class="num">${esc(r.permesso)||'?'}</span></div>
         <div class="m">${esc(meta)}</div>
-        ${why ? `<div class="why">${esc(why)}</div>` : `<label class="capo">Capo<input data-capo="${i}" value="${esc(capo)}" placeholder="Nome del capo"></label>`}
+        ${why ? `<div class="why">${esc(why)}</div>` : `<label class="capo">Capo<input data-capo="${i}" value="${esc(r.capo||'')}" list="dlCapi" autocomplete="off" style="text-transform:uppercase" placeholder="Preposto dell'impresa"></label>`}
         ${!why && r.people.length > 4 ? `<div class="why">Nel Foglio1 ci sono 4 colonne per le date dei corsi: verranno scritte le prime 4.</div>` : ''}
       </div></div>`;
   }).join('');
@@ -1192,7 +1261,7 @@ async function sendReg(b){
     return {permesso:r.permesso, giorno:isoD(r.data), costruzione:r.cn, capo,
             nominativi:r.people.map(p=>p.nome), esperienze:r.people.map(p=>isoD(p.esperienza))};
   });
-  const capo = righe.map(x=>x.capo).filter(Boolean).pop(); if (capo) lsSet('spaziConfinati.capo', capo);
+  sel.forEach((i, k) => { results[i].capo = righe[k].capo.trim().toUpperCase(); });
   b.dataset.busy = 1; b.disabled = true; b.innerHTML = '<span class="spin"></span>Scrittura nel registro…';
   if (!apiOk) return regInBrowser(righe, b);
   try {
@@ -1477,6 +1546,11 @@ async function analyze(){
       const y0 = lA ? lA.bbox.y1 : canvas.height*0.25;
       const lB = lines.find(l=>/AREA DI LAVORO|COSTRUZIONE NAVALE/i.test(l.text) && l.bbox.y0>y0);
       const y1 = lB ? lB.bbox.y0 : Math.min(canvas.height, y0 + canvas.height*0.35);
+      r.capo = leggiCapo(lines, canvas.width);
+      if (!r.capo){
+        const z = await leggiCapoZona(worker, canvas, lines, lA ? lA.bbox.y0 : 0);
+        r.capo = z.capo; r.testo += '\n----- riquadro preposto impresa -----\n' + z.testo;
+      }
       step = `Foto ${i+1} di ${files.length}: lettura delle matricole`;
       await worker.setParameters({tessedit_pageseg_mode:'6', tessedit_char_whitelist:'0123456789ABCDEFGHIJKLMNOPQRSTUVZ '});
       const crop = await worker.recognize(cropCanvas(canvas, y0, y1, 0.6));
@@ -1596,6 +1670,7 @@ function permitCard(r, i){
       <div class="fields">
         <label>Numero permesso<input class="mono" value="${esc(r.permesso)}" data-act="perm" data-i="${i}" inputmode="numeric"></label>
         <label>Data<span class="val num">${fmtD(r.data)}</span></label>
+        <label class="f-capo">Capo (preposto impresa)<input value="${esc(r.capo||'')}" list="dlCapi" data-act="capo" data-i="${i}" autocomplete="off" placeholder="Non letto: scrivilo"></label>
         ${r.impresa?`<label>Impresa<span class="val">${esc(r.impresa)}</span></label>`:''}
         <label>Foto<button class="lnk" data-act="zoomr" data-i="${i}">${esc(r.file)}</button></label>
       </div>
@@ -1683,6 +1758,7 @@ $('#view').addEventListener('change', e => {
   if (busy) return;
   if (t.dataset.act==='code') results[i].codes[+t.dataset.j].code = t.value.replace(/\D/g,'');
   else if (t.dataset.act==='perm') results[i].permesso = t.value.replace(/\D/g,'');
+  else if (t.dataset.act==='capo'){ results[i].capo = t.value.trim().toUpperCase(); return saveSession(); }
   else return;
   render(); saveSession();
 });
